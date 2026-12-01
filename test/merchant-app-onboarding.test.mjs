@@ -109,7 +109,21 @@ test('app-first merchant registration, pending approval, in-app signing and prot
   assert.equal((await post('/api/merchant/onboarding/activate',{signature:'Again',accept:true,confirmBusinessInventory:true},pendingCookie)).status,403);
   const item={brand:'Vintage Designer',category:'Jewelry',condition:'Excellent',stockConfirmed:true,photos:[{data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO++p6cAAAAASUVORK5CYII='}]};
   const listing=await post('/api/merchant/items',item,liveCookie);assert.equal(listing.status,201);
-  assert.equal((await get('/api/merchant/items',liveCookie)).status,200);
+  const submitted=(await listing.json()).id;
+  assert.match(submitted,/^RS-[A-F0-9]{10}$/);
+  // Merchant-held inventory has no warehouse bin control. Saving a review must work without it.
+  const reviewResponse=await post('/api/admin/submissions/'+submitted+'/update',{
+   status:'REJECTED',adminNotes:'Test item: please upload a valid product name.',
+   tracking:'',sku:'MERCHANT-001',receivedVerified:false,estimateDollars:''
+  },staffCookie);
+  assert.equal(reviewResponse.status,200,await reviewResponse.text().catch(()=>''));
+  const detail=(await (await get('/api/admin/submissions/'+submitted,staffCookie)).json()).item;
+  assert.equal(detail.status,'REJECTED');
+  assert.equal(detail.admin_notes,'Test item: please upload a valid product name.');
+  assert.equal(detail.intake_source,'MERCHANT');
+  assert.equal(detail.bin_location,'','Warehouse bin must remain optional for merchant-held items.');
+  const visible=(await (await get('/api/merchant/items',liveCookie)).json()).items;
+  assert.equal(visible.find(x=>x.id===submitted)?.status,'REJECTED','Merchant sees updated item status.');
   assert.equal((await get('/api/admin/partners',liveCookie)).status,401);
   const relog=await post('/api/merchant/login',{email:signup.email,password:signup.password});assert.equal(relog.status,200);
   assert.ok((relog.headers.get('set-cookie')||'').startsWith('shukchic_merchant='));
