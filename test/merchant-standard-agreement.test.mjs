@@ -26,7 +26,7 @@ test('standard boutique agreement is personalized, versioned and different from 
  assert.match(first,/ship directly to the buyer/i);
  assert.match(first,/signature: Provided separately/);
  assert.doesNotMatch(first,/DO NOT SHIP ANY PHYSICAL ITEMS/);
- assert.doesNotMatch(first,/\\{\\{[A-Z]+\\}\\}/);
+ assert.equal(first.includes('{{'),false,'all merchant placeholders must resolve');
  assert.doesNotMatch(second,/The Garden Boutique|345 Longleaf Avenue|Pat Owner/);
  assert.notEqual(first,second);
  assert.match(STANDARD_AGREEMENT_VERSION,/merchant-boutique/);
@@ -45,12 +45,12 @@ test('tier thresholds match published 60, 70, 80 percent standards',()=>{
 
 test('merchant staff dashboard does not ask for commission, freeform terms or repeat signatures',()=>{
  const admin=read('public/assets/merchant-admin.js'),app=read('public/assets/merchant-app.js');
- assert.doesNotMatch(admin,/SHUKCHIC commission \\(\\%\\)/);
- assert.doesNotMatch(admin,/document\\.createElement\\('textarea'\\)/);
+ assert.equal(admin.includes('SHUKCHIC commission (%)'),false);
+ assert.equal(admin.includes("document.createElement('textarea')"),false);
  assert.match(admin,/Approve & notify merchant in app/);
  assert.match(admin,/agreement-preview/);
- assert.match(admin,/standard-agreement\\/activate/);
+ assert.ok(admin.includes('standard-agreement/activate'));
  assert.match(admin,/Read the standard agreement and payout schedule/);
- assert.match(app,/data\\.commissionScheme==='STANDARD_TIERED_V1'/);
+ assert.ok(app.includes("data.commissionScheme==='STANDARD_TIERED_V1'"));
  assert.match(app,/Not payable earnings/);
 });
