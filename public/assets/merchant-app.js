@@ -27,8 +27,17 @@ async function refresh(){
  if(['READY_TO_SHIP','TRACKING_AVAILABLE'].includes(order.status)){const btn=put(card,'button','I handed it to the carrier','merchant-outline');btn.type='button';btn.addEventListener('click',async()=>{btn.disabled=true;try{await api('/api/merchant/shipping/'+order.id,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await refresh();}catch(e){alert(e.message);btn.disabled=false;}});}
  }
  if(!data.orders.length)put(shipping,'p','No shipping tasks yet. SHUKCHIC will add a QR code or label when one of your items sells.','merchant-note');
- let subtotal=0;for(const order of data.orders){const earningsCents=Math.round(order.order_total_cents*(100-data.commissionPercent)/100);subtotal+=earningsCents;const line=put(earnings,'article','', 'merchant-item');put(line,'h3',money(earningsCents));put(line,'p','Order '+order.ebay_order_id+' · '+order.status.replaceAll('_',' '));}
- $('merchantEarningsTotal').textContent=money(subtotal);$('merchantEarningsRate').textContent='Estimated '+(100-data.commissionPercent)+'% merchant share of recorded sales';
+ const tiered=data.commissionScheme==='STANDARD_TIERED_V1';
+ let subtotal=0,estimatedCount=0;
+ for(const order of data.orders){
+  const estimate=Number.isSafeInteger(order.illustrativeShareCents)?order.illustrativeShareCents:null;
+  if(estimate!==null){subtotal+=estimate;estimatedCount++;}
+  const line=put(earnings,'article','', 'merchant-item');
+  put(line,'h3',estimate===null?'Share pending':money(estimate)+' (illustrative)');
+  put(line,'p','Order '+order.ebay_order_id+' · '+order.status.replaceAll('_',' ')+(tiered&&order.illustrativeSharePercent!==null?' · approx. '+order.illustrativeSharePercent+'% merchant tier':''));
+ }
+ $('merchantEarningsTotal').textContent=estimatedCount?money(subtotal):'$0.00';
+ $('merchantEarningsRate').textContent=tiered?'Illustrative only: 60% / 70% / 80% by completed item price. Estimates use recorded order totals and exclude actual fee, tax, refund and shipping reconciliation. Not payable earnings.':'Estimated '+(100-data.commissionPercent)+'% merchant share of recorded sales (before reconciliation).';
  if(!data.orders.length)put(earnings,'p','Earnings appear as verified eBay orders are assigned to your inventory.','merchant-note');
 }
 async function startHome(data){const m=data.merchant;$('merchantBusinessName').textContent=m.storeName||m.business;$('merchantAddress').textContent='Ships from '+m.city+', '+m.state+' '+m.postalCode;show('merchantHome');
@@ -52,7 +61,7 @@ function showPending(data){
  $('merchantPendingText').textContent=approved?'Welcome! Review and sign your individual partnership terms below to unlock your inventory, shipping and earnings tools.':data.status==='INVITATION_EXPIRED'?'Your approval invitation has expired. Contact SHUKCHIC to renew it.':data.status==='ACTIVE'?'Your account is active. Sign in to continue.':data.status==='REJECTED'?'Contact SHUKCHIC for more information.':'We received your store details. You can reopen this app anytime to check your approval. SHUKCHIC also sends an email when your agreement is ready.';
  $('merchantPendingAgreementForm').hidden=!approved;
  if(approved){
-  $('merchantApprovedCommission').textContent='SHUKCHIC commission: '+data.commissionPercent+'%. See the full agreement for fees and settlement terms.';
+  $('merchantApprovedCommission').textContent=data.commissionScheme==='STANDARD_TIERED_V1'?'Your standard merchant share: 60% for $100–$499, 70% for $500–$999, and 80% for $1,000+ of net sale proceeds. Review all prefilled terms before signing.':'SHUKCHIC commission: '+data.commissionPercent+'%. See the full agreement for fees and settlement terms.';
   $('merchantPendingTerms').textContent=data.agreementText;
  }
  show('merchantPending');
@@ -142,7 +151,7 @@ async function signOut(){await api('/api/merchant/logout',{method:'POST',headers
 $('merchantLogout').addEventListener('click',signOut);
 $('merchantPendingLogout').addEventListener('click',signOut);
 const params=new URLSearchParams(location.search),invite=params.get('invite');if(invite){
- show('merchantActivate');api('/api/merchant/invite?token='+encodeURIComponent(invite)).then(data=>{const form=$('merchantActivateForm');$('merchantInviteBusiness').textContent=data.business;$('merchantInviteCommission').textContent='SHUKCHIC commission: '+data.commissionPercent+'% of the agreed sales basis. See signed terms for all deductions and payout conditions.';$('merchantAgreementText').textContent=data.agreementText;form.hidden=false;
+ show('merchantActivate');api('/api/merchant/invite?token='+encodeURIComponent(invite)).then(data=>{const form=$('merchantActivateForm');$('merchantInviteBusiness').textContent=data.business;$('merchantInviteCommission').textContent=data.commissionScheme==='STANDARD_TIERED_V1'?'Standard merchant share: 60% / 70% / 80% of net sale proceeds based on completed item selling price.':'SHUKCHIC commission: '+data.commissionPercent+'% of the agreed sales basis. See signed terms for all deductions and payout conditions.';$('merchantAgreementText').textContent=data.agreementText;form.hidden=false;
  form.addEventListener('submit',async e=>{e.preventDefault();if(!form.reportValidity())return;const submit=form.querySelector('button[type=submit]');submit.disabled=true;
  try{const body={...formBody(form),token:invite,accept:form.elements.accept.checked,confirmBusinessInventory:form.elements.confirmBusinessInventory.checked};await api('/api/merchant/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});history.replaceState({},'', '/merchant');await startHome(await api('/api/merchant/session'));}catch(err){$('merchantInviteStatus').textContent=err.message;submit.disabled=false;}
  });}).catch(err=>{$('merchantInviteStatus').textContent=err.message;});
