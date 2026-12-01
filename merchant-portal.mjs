@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {STANDARD_AGREEMENT_VERSION,STANDARD_COMMISSION_SCHEME,STANDARD_AGREEMENT_TEMPLATE,renderStandardMerchantAgreement,merchantTierForSalePriceCents} from './merchant-standard-agreement.mjs';
 
 const safe=(value,max=300)=>String(value??'').trim().slice(0,max);
 const validEmail=value=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)&&value.length<=254;
@@ -18,14 +19,18 @@ export function createMerchantPortal({db,sessionSecret,uploadDir,mailEnabled=fal
  db.exec("CREATE TABLE IF NOT EXISTS merchant_applications(id TEXT PRIMARY KEY,business TEXT NOT NULL,contact TEXT NOT NULL,email TEXT NOT NULL,phone TEXT NOT NULL DEFAULT '',city TEXT NOT NULL,state TEXT NOT NULL,postal_code TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'APPLIED',created_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS merchant_accounts(id TEXT PRIMARY KEY,application_id TEXT NOT NULL UNIQUE REFERENCES merchant_applications(id),business TEXT NOT NULL,email TEXT NOT NULL UNIQUE,contact TEXT NOT NULL,city TEXT NOT NULL,state TEXT NOT NULL,postal_code TEXT NOT NULL,password_hash TEXT NOT NULL DEFAULT '',commission_percent REAL NOT NULL,agreement_text TEXT NOT NULL,agreement_sha TEXT NOT NULL,signature TEXT NOT NULL DEFAULT '',signed_at TEXT,signature_ip_hash TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS merchant_onboarding_accounts (application_id TEXT PRIMARY KEY REFERENCES merchant_applications(id),email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,created_at TEXT NOT NULL)");
+ db.exec("CREATE TABLE IF NOT EXISTS merchant_standard_agreement_approval (id TEXT PRIMARY KEY,template_sha TEXT NOT NULL,approved_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS merchant_invites(id TEXT PRIMARY KEY,merchant_id TEXT NOT NULL REFERENCES merchant_accounts(id),secret_hash TEXT NOT NULL UNIQUE,expires_at TEXT NOT NULL,used_at TEXT,created_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS merchant_items(merchant_id TEXT NOT NULL REFERENCES merchant_accounts(id),submission_id TEXT NOT NULL UNIQUE REFERENCES submissions(id),stock_confirmed INTEGER NOT NULL,created_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS merchant_shipping_tasks(id TEXT PRIMARY KEY,merchant_id TEXT NOT NULL REFERENCES merchant_accounts(id),submission_id TEXT NOT NULL REFERENCES submissions(id),ebay_order_id TEXT NOT NULL UNIQUE,order_total_cents INTEGER NOT NULL,carrier TEXT NOT NULL,label_filename TEXT NOT NULL,label_mime TEXT NOT NULL,tracking TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'READY_TO_SHIP',created_at TEXT NOT NULL,shipped_at TEXT)");
 if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='ship_street'))db.exec("ALTER TABLE merchant_accounts ADD COLUMN ship_street TEXT NOT NULL DEFAULT ''");
  if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='store_display_name'))db.exec("ALTER TABLE merchant_accounts ADD COLUMN store_display_name TEXT NOT NULL DEFAULT ''");
+ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='commission_scheme'))db.exec("ALTER TABLE merchant_accounts ADD COLUMN commission_scheme TEXT NOT NULL DEFAULT 'FIXED'");
 if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='ebay_location_key'))db.exec("ALTER TABLE merchant_accounts ADD COLUMN ebay_location_key TEXT NOT NULL DEFAULT ''");
  if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='ebay_location_verified_at'))db.exec("ALTER TABLE merchant_accounts ADD COLUMN ebay_location_verified_at TEXT");
  if(!db.prepare('PRAGMA table_info(merchant_applications)').all().some(x=>x.name==='ship_street'))db.exec("ALTER TABLE merchant_applications ADD COLUMN ship_street TEXT NOT NULL DEFAULT ''");
+ const standardTemplateHash=sha(STANDARD_AGREEMENT_TEMPLATE);
+ const standardApproved=()=>db.prepare("SELECT template_sha FROM merchant_standard_agreement_approval WHERE id='default'").get()?.template_sha===standardTemplateHash;
  const addCookie=(res,value,remove=false)=>res.setHeader('Set-Cookie','shukchic_merchant='+value+'; HttpOnly; Path=/; SameSite=Lax; '+(process.env.NODE_ENV==='production'?'Secure; ':'')+'Max-Age='+(remove?0:30*86400));
  const addApplicantCookie=(res,value,remove=false)=>{
   const prior=res.getHeader('Set-Cookie'),cookie='shukchic_applicant='+value+'; HttpOnly; Path=/; SameSite=Lax; '+(process.env.NODE_ENV==='production'?'Secure; ':'')+'Max-Age='+(remove?0:30*86400);
@@ -36,7 +41,7 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
   const token=clientCookie(req,'shukchic_merchant');const [p,signature]=token.split('.');if(!p||!signature||p.length>500)return null;
   const expected=crypto.createHmac('sha256',sessionSecret).update(p).digest('base64url');if(!equal(expected,signature))return null;
   try{const obj=JSON.parse(Buffer.from(p,'base64url').toString('utf8'));if(obj.v!==1||obj.exp<Date.now())return null;
-   return db.prepare('SELECT id,business,email,contact,city,state,postal_code,ship_street,store_display_name,commission_percent,signed_at,ebay_location_key FROM merchant_accounts WHERE id=? AND active=1').get(obj.id)||null;
+   return db.prepare('SELECT id,business,email,contact,city,state,postal_code,ship_street,store_display_name,commission_percent,commission_scheme,signed_at,ebay_location_key FROM merchant_accounts WHERE id=? AND active=1').get(obj.id)||null;
   }catch{return null;}
  }
  const makeApplicantSession=id=>{
@@ -58,22 +63,22 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
   const app=loggedApplicant(req);if(!app)return null;
   const result={business:app.business,status:app.status,storeName:app.business,contact:app.contact,city:app.city,state:app.state,submittedAt:app.created_at};
   if(app.status==='INVITED'){
-   const account=db.prepare('SELECT business,commission_percent,agreement_text FROM merchant_accounts WHERE application_id=? AND active=0').get(app.id);
+   const account=db.prepare('SELECT business,commission_percent,commission_scheme,agreement_text FROM merchant_accounts WHERE application_id=? AND active=0').get(app.id);
    const validInvite=db.prepare('SELECT 1 FROM merchant_invites i JOIN merchant_accounts m ON m.id=i.merchant_id WHERE m.application_id=? AND i.used_at IS NULL AND i.expires_at>?').get(app.id,new Date().toISOString());
-   if(account&&validInvite){result.agreementText=account.agreement_text;result.commissionPercent=account.commission_percent;result.readyToSign=true;}
+   if(account&&validInvite){result.agreementText=account.agreement_text;result.commissionPercent=account.commission_percent;result.commissionScheme=account.commission_scheme;result.readyToSign=true;}
    else result.status='INVITATION_EXPIRED';
   }
   return result;
  }
  function invite(token){
   if(!/^[A-Za-z0-9_-]{32,80}$/.test(String(token||'')))return null;
-  return db.prepare('SELECT i.id AS invite_id,i.expires_at,i.used_at,m.id,m.business,m.contact,m.email,m.commission_percent,m.agreement_text,m.agreement_sha FROM merchant_invites i JOIN merchant_accounts m ON m.id=i.merchant_id WHERE i.secret_hash=?').get(sha(token));
+  return db.prepare('SELECT i.id AS invite_id,i.expires_at,i.used_at,m.id,m.business,m.contact,m.email,m.commission_percent,m.commission_scheme,m.agreement_text,m.agreement_sha FROM merchant_invites i JOIN merchant_accounts m ON m.id=i.merchant_id WHERE i.secret_hash=?').get(sha(token));
  }
  async function mail(to,subject,body,id){
   if(!mailEnabled)return false;
   try{const response=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+resendKey,'Content-Type':'application/json','Idempotency-Key':id},body:JSON.stringify({from:emailFrom,to:[to],subject,html:body}),signal:AbortSignal.timeout(9000)});return response.ok;}catch{return false;}
  }
- const responseAccount=m=>({business:m.business,storeName:m.store_display_name||m.business,contact:m.contact,email:m.email,city:m.city,state:m.state,postalCode:m.postal_code,street:m.ship_street||'',storeReady:!!m.ship_street,locationReady:!!m.ebay_location_key,commissionPercent:m.commission_percent});
+ const responseAccount=m=>({business:m.business,storeName:m.store_display_name||m.business,contact:m.contact,email:m.email,city:m.city,state:m.state,postalCode:m.postal_code,street:m.ship_street||'',storeReady:!!m.ship_street,locationReady:!!m.ebay_location_key,commissionPercent:m.commission_percent,commissionScheme:m.commission_scheme||'FIXED'});
  function owner(req,res){const u=logged(req);if(!u){stringify(res,401,{error:'Merchant sign-in required.'});return null;}return u;}
  async function handle(req,res,url,helpers){
   const p=url.pathname,method=req.method||'GET',send=(status,v)=>stringify(res,status,v);
@@ -114,7 +119,7 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
   }
   if(method==='GET'&&p==='/api/merchant/invite'){
    const info=invite(url.searchParams.get('token'));if(!info||info.used_at||Date.parse(info.expires_at)<Date.now())return send(404,{error:'Invitation unavailable or expired.'}),true;
-   return send(200,{business:info.business,contact:info.contact,email:info.email,commissionPercent:info.commission_percent,agreementText:info.agreement_text,agreementHash:info.agreement_sha}),true;
+   return send(200,{business:info.business,contact:info.contact,email:info.email,commissionPercent:info.commission_percent,commissionScheme:info.commission_scheme||'FIXED',agreementText:info.agreement_text,agreementHash:info.agreement_sha}),true;
   }
   if(method==='POST'&&p==='/api/merchant/activate'){
    const b=await body(15000),info=invite(b.token);
@@ -172,33 +177,55 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
    if(!helpers.admin)return send(401,{error:'Admin sign-in required.'}),true;
    if(method==='GET'&&p==='/api/admin/partners'){
     const applications=db.prepare('SELECT a.*,EXISTS(SELECT 1 FROM merchant_onboarding_accounts o WHERE o.application_id=a.id) AS in_app_onboarding FROM merchant_applications a ORDER BY a.created_at DESC LIMIT 200').all();
-    const merchants=db.prepare('SELECT id,application_id,business,email,city,state,postal_code,commission_percent,signed_at,active,ship_street,ebay_location_key FROM merchant_accounts ORDER BY created_at DESC').all();
-    return send(200,{applications,merchants}),true;
+    const merchants=db.prepare('SELECT id,application_id,business,email,city,state,postal_code,commission_percent,commission_scheme,signed_at,active,ship_street,ebay_location_key FROM merchant_accounts ORDER BY created_at DESC').all();
+    return send(200,{applications,merchants,standardAgreement:{version:STANDARD_AGREEMENT_VERSION,templateHash:standardTemplateHash,approved:standardApproved(),text:STANDARD_AGREEMENT_TEMPLATE}}),true;
+   }
+   if(method==='POST'&&p==='/api/admin/partners/standard-agreement/activate'){
+    const b=await body(1500);
+    if(b.templateHash!==standardTemplateHash||b.reviewedTerms!==true)return send(400,{error:'Review the current master agreement with legal counsel and explicitly confirm this exact version before activation.'}),true;
+    const now=new Date().toISOString();
+    db.prepare("INSERT INTO merchant_standard_agreement_approval(id,template_sha,approved_at) VALUES('default',?,?) ON CONFLICT(id) DO UPDATE SET template_sha=excluded.template_sha,approved_at=excluded.approved_at").run(standardTemplateHash,now);
+    return send(200,{ok:true,version:STANDARD_AGREEMENT_VERSION,approvedAt:now}),true;
+   }
+   const preview=p.match(/^\/api\/admin\/partners\/([a-f0-9-]{36})\/agreement-preview$/);
+   if(method==='GET'&&preview){
+    const application=db.prepare('SELECT * FROM merchant_applications WHERE id=?').get(preview[1]);
+    if(!application)return send(404,{error:'Application not found.'}),true;
+    try{return send(200,{agreementText:renderStandardMerchantAgreement(application),version:STANDARD_AGREEMENT_VERSION,templateHash:standardTemplateHash,masterApproved:standardApproved()}),true;}
+    catch{return send(409,{error:'Merchant must complete their ship-from address in the mobile app before agreement preparation.'}),true;}
    }
    const approve=p.match(/^\/api\/admin\/partners\/([a-f0-9-]{36})\/invite$/);
    if(method==='POST'&&approve){
     const a=db.prepare('SELECT * FROM merchant_applications WHERE id=?').get(approve[1]);if(!a)return send(404,{error:'Application not found.'}),true;
-    const b=await body(20000),pct=digit(b.commissionPercent),terms=safe(b.agreementText,12500);
-    if(!Number.isInteger(pct)||pct<0||pct>80||terms.length<350||!b.reviewedTerms)return send(400,{error:'Enter reviewed merchant agreement text (350+ characters) and a confirmed SHUKCHIC commission percentage of 0–80.'}),true;
+    const b=await body(20000),inApp=!!db.prepare('SELECT 1 FROM merchant_onboarding_accounts WHERE application_id=?').get(a.id);
+    let pct,terms,scheme='FIXED';
+    if(inApp){
+     if(!standardApproved())return send(409,{error:'The standard merchant agreement must be approved once in Admin before new merchants can be invited.'}),true;
+     if(Object.hasOwn(b,'agreementText')||Object.hasOwn(b,'commissionPercent'))return send(400,{error:'Standard merchant agreements are generated server-side; do not send custom commission or agreement text.'}),true;
+     try{terms=renderStandardMerchantAgreement(a);}catch{return send(409,{error:'Complete the merchant business and ship-from address before approval.'}),true;}
+     pct=0;scheme=STANDARD_COMMISSION_SCHEME;
+    }else{
+     pct=digit(b.commissionPercent);terms=safe(b.agreementText,12500);
+     if(!Number.isInteger(pct)||pct<0||pct>80||terms.length<350||!b.reviewedTerms)return send(400,{error:'Legacy applications require individually reviewed terms and a fixed commission.'}),true;
+    }
     let m=db.prepare('SELECT * FROM merchant_accounts WHERE application_id=?').get(a.id),stamp=new Date().toISOString();
     if(m?.signed_at)return send(409,{error:'Partner already signed. Changes require a new agreement process.'}),true;
     if(!m){const duplicate=db.prepare('SELECT id FROM merchant_accounts WHERE email=?').get(a.email);if(duplicate)return send(409,{error:'Merchant email already registered.'}),true;
-      const id=crypto.randomUUID();db.prepare('INSERT INTO merchant_accounts(id,application_id,business,email,contact,city,state,postal_code,commission_percent,agreement_text,agreement_sha,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,a.id,a.business,a.email,a.contact,a.city,a.state,a.postal_code,pct,terms,sha(terms),stamp);
+      const id=crypto.randomUUID();db.prepare('INSERT INTO merchant_accounts(id,application_id,business,email,contact,city,state,postal_code,commission_percent,commission_scheme,agreement_text,agreement_sha,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,a.id,a.business,a.email,a.contact,a.city,a.state,a.postal_code,pct,scheme,terms,sha(terms),stamp);
       m=db.prepare('SELECT * FROM merchant_accounts WHERE id=?').get(id);
       if(a.ship_street)db.prepare('UPDATE merchant_accounts SET ship_street=?,store_display_name=? WHERE id=?').run(a.ship_street,a.business,id);
     }else{
-      db.prepare('UPDATE merchant_accounts SET commission_percent=?,agreement_text=?,agreement_sha=? WHERE id=?').run(pct,terms,sha(terms),m.id);
+      db.prepare('UPDATE merchant_accounts SET commission_percent=?,commission_scheme=?,agreement_text=?,agreement_sha=? WHERE id=?').run(pct,scheme,terms,sha(terms),m.id);
     }
     const raw=crypto.randomBytes(32).toString('base64url'),id=crypto.randomUUID(),expires=new Date(Date.now()+7*86400_000).toISOString();
     db.prepare('UPDATE merchant_invites SET used_at=? WHERE merchant_id=? AND used_at IS NULL').run(stamp,m.id);
     db.prepare('INSERT INTO merchant_invites(id,merchant_id,secret_hash,expires_at,created_at) VALUES(?,?,?,?,?)').run(id,m.id,sha(raw),expires,stamp);
     db.prepare("UPDATE merchant_applications SET status='INVITED' WHERE id=?").run(a.id);
     const link=baseUrl+'/merchant?invite='+encodeURIComponent(raw);
-    const inApp=!!db.prepare('SELECT 1 FROM merchant_onboarding_accounts WHERE application_id=?').get(a.id);
     const sent=inApp?
      await mail(m.email,'SHUKCHIC store approved — open your merchant app','<h2>Your boutique is approved!</h2><p>Open the SHUKCHIC Merchant App on your phone, review your partnership agreement, sign it, and start listing.</p><p><a href="'+baseUrl+'/merchant">Open your Merchant App</a></p><p>Your approval invitation is valid for seven days.</p>','merchant-invite-'+id):
      await mail(m.email,'SHUKCHIC merchant partnership invitation','<h2>Welcome to SHUKCHIC</h2><p>Review and sign your merchant partnership terms, then activate your secure mobile account.</p><p><a href="'+link+'">Activate your merchant account</a></p><p>This link expires in seven days.</p>','merchant-invite-'+id);
-    return send(200,{ok:true,emailSent:sent,inAppOnboarding:inApp,...(inApp?{}:{inviteUrl:link}),expiresAt:expires}),true;
+    return send(200,{ok:true,emailSent:sent,inAppOnboarding:inApp,commissionScheme:scheme,agreementHash:sha(terms),... (inApp?{}:{inviteUrl:link}),expiresAt:expires}),true;
    }
    const loc=p.match(/^\/api\/admin\/partners\/([a-f0-9-]{36})\/location$/);
    if(method==='POST'&&loc){
@@ -278,7 +305,7 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
    return send(200,{ok:true}),true;
   }
   if(method==='GET'&&p==='/api/merchant/agreement'){
-   const record=db.prepare('SELECT business,agreement_text,agreement_sha,signature,signed_at,commission_percent FROM merchant_accounts WHERE id=?').get(user.id);
+   const record=db.prepare('SELECT business,agreement_text,agreement_sha,signature,signed_at,commission_percent,commission_scheme FROM merchant_accounts WHERE id=?').get(user.id);
    return send(200,{agreement:record}),true;
   }
   if(method==='POST'&&p==='/api/merchant/sync-shipping'){
@@ -304,7 +331,15 @@ if(!db.prepare('PRAGMA table_info(merchant_accounts)').all().some(x=>x.name==='e
   if(method==='GET'&&p==='/api/merchant/items'){
    const items=db.prepare("SELECT s.id,s.brand,s.category,s.condition,s.description,s.sku,s.status,s.created_at,s.received_verified,(SELECT COUNT(*) FROM photos p WHERE p.submission_id=s.id) AS photo_count FROM submissions s JOIN merchant_items mi ON mi.submission_id=s.id WHERE mi.merchant_id=? ORDER BY s.created_at DESC LIMIT 200").all(user.id);
    const tasks=db.prepare('SELECT id,submission_id,ebay_order_id,order_total_cents,carrier,tracking,status,created_at,shipped_at FROM merchant_shipping_tasks WHERE merchant_id=? ORDER BY created_at DESC LIMIT 100').all(user.id);
-   return send(200,{items,orders:tasks,commissionPercent:user.commission_percent,merchant:responseAccount(user)}),true;
+   const orders=tasks.map(task=>{
+    if(user.commission_scheme===STANDARD_COMMISSION_SCHEME){
+     // An eBay order total can include tax/shipping. This is a rough illustration, not verified item-level net proceeds.
+     const tierPercent=merchantTierForSalePriceCents(task.order_total_cents);
+     return {...task,illustrativeSharePercent:tierPercent,illustrativeShareCents:tierPercent===null?null:Math.round(task.order_total_cents*tierPercent/100)};
+    }
+    return {...task,illustrativeSharePercent:100-user.commission_percent,illustrativeShareCents:Math.round(task.order_total_cents*(100-user.commission_percent)/100)};
+   });
+   return send(200,{items,orders,commissionPercent:user.commission_percent,commissionScheme:user.commission_scheme||'FIXED',merchant:responseAccount(user)}),true;
   }
   if(method==='POST'&&p==='/api/merchant/items'){
    if(!user.ship_street)return send(409,{error:'Set your real boutique shipping address in Store settings before adding items.'}),true;
