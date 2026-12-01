@@ -22,7 +22,7 @@ test('merchant item Save Changes supports review forms with no warehouse-bin fie
  assert.doesNotMatch(save,/await refresh\(\)/);
  assert.match(save,/reflectSavedReview\(id,payload.status,previousStatus\)/);
  assert.match(script,/Internal notes \(staff only\)/);
- assert.match(html,/admin\.js\?v=20261201-merchant-review-save/);
+ assert.match(html,/admin\.js\?v=20261201-smooth-save/);
  assert.doesNotThrow(()=>new Function(script));
 });
 
