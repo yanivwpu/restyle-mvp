@@ -205,7 +205,40 @@ $('#ebayDisconnectBtn')?.addEventListener('click',async()=>{
  try{await api('/api/admin/ebay/oauth/disconnect',{method:'POST',body:'{}'});await loadEbayStatus();}
  catch(e){alert(e.message);}finally{b.disabled=false;}
 });
-async function refresh(){try{const r=await api('/api/admin/submissions');items=r.items;$('#count').textContent=`(${items.length})`;const review=items.filter(x=>['SUBMITTED','NEEDS_INFO'].includes(x.status)).length;const waiting=items.filter(x=>['ACCEPTED','AWAITING_SHIPMENT'].includes(x.status)).length;const onhand=items.filter(x=>['RECEIVED','READY_TO_LIST','LISTED'].includes(x.status)).length;$('#stats').innerHTML=[['Total submissions',items.length],['Needs review',review],['Awaiting inventory',waiting],['Warehouse / listing',onhand]].map(([t,v])=>`<div class="stat"><strong>${v}</strong><span>${t}</span></div>`).join('');drawList();if(!items.length){$('#detailPanel').innerHTML='<div class="empty-state"><div>◎</div><h2>Ready for the first item</h2><p>New submissions will appear here for review, agreement signing, and listing preparation. Only a staff member can explicitly publish a reviewed listing to eBay.</p><a href="/admin/new-item" class="small-button">Add an item</a></div>';}else if(selected&&items.some(x=>x.id===selected))await showDetail(selected);}catch(e){$('#itemList').textContent='Unable to refresh: '+e.message;}}
+function updateSubmissionStats(){
+ $('#count').textContent=`(${items.length})`;
+ const review=items.filter(x=>['SUBMITTED','NEEDS_INFO'].includes(x.status)).length;
+ const waiting=items.filter(x=>['ACCEPTED','AWAITING_SHIPMENT'].includes(x.status)).length;
+ const onhand=items.filter(x=>['RECEIVED','READY_TO_LIST','LISTED'].includes(x.status)).length;
+ $('#stats').innerHTML=[['Total submissions',items.length],['Needs review',review],['Awaiting inventory',waiting],['Warehouse / listing',onhand]].map(([t,v])=>`<div class="stat"><strong>${v}</strong><span>${t}</span></div>`).join('');
+}
+function reflectSavedReview(id,status,previousStatus){
+ const match=items.find(x=>x.id===id);
+ if(match)match.status=status;
+ updateSubmissionStats();
+ const badgeClass='badge-status'+(status==='REJECTED'?' rejected':['LISTED','PAID','READY_TO_LIST'].includes(status)?' ready':'');
+ // Preserve the main gallery and editor DOM instead of replacing the entire detail panel.
+ const headBadge=$('#detailPanel .detail-head > .badge-status');
+ if(headBadge){headBadge.className=badgeClass;headBadge.textContent=label(status);}
+ const row=[...$('#itemList').querySelectorAll('.item-row')].find(x=>x.dataset.submissionId===id);
+ if(row){
+  const badge=row.querySelector('.badge-status');
+  if(badge){badge.className=badgeClass;badge.textContent=label(status);}
+  if($('#filter').value&&$('#filter').value!==status)drawList();
+ }
+ const history=$('#detailPanel .detail-history');
+ if(history){
+  const line=document.createElement('div');
+  line.className='mail-line';
+  const event=document.createElement('span');event.textContent='STATUS '+previousStatus+' → '+status;
+  const when=document.createElement('small');when.textContent=new Date().toLocaleString();
+  line.append(event,when);
+  history.querySelector('h3')?.insertAdjacentElement('afterend',line);
+  const entries=history.querySelectorAll('.mail-line');
+  if(entries.length>8)entries[entries.length-1].remove();
+ }
+}
+async function refresh(){try{const r=await api('/api/admin/submissions');items=r.items;updateSubmissionStats();drawList();if(!items.length){$('#detailPanel').innerHTML='<div class="empty-state"><div>◎</div><h2>Ready for the first item</h2><p>New submissions will appear here for review, agreement signing, and listing preparation. Only a staff member can explicitly publish a reviewed listing to eBay.</p><a href="/admin/new-item" class="small-button">Add an item</a></div>';}else if(selected&&items.some(x=>x.id===selected))await showDetail(selected);}catch(e){$('#itemList').textContent='Unable to refresh: '+e.message;}}
 function drawList(){const q=$('#search').value.toLowerCase(),filter=$('#filter').value;const matches=items.filter(x=>(!filter||x.status===filter)&&(!q||[x.brand,x.first_name,x.email,x.id].join(' ').toLowerCase().includes(q)));const list=$('#itemList');list.replaceChildren();if(matches.length===0){list.innerHTML=items.length===0?'<div class="no-results"><p>No submissions yet.</p><a href="/admin/new-item" class="small-button">Add an item</a></div>':'<p class="no-results">No submissions match your search.</p>';return;}matches.forEach(x=>{const row=document.createElement('button');row.type='button';row.className='item-row'+(x.id===selected?' selected':'');row.dataset.submissionId=x.id;const thumb=x.photo_count?`<img class="item-thumbnail" src="/api/admin/photos/${esc(x.first_photo||'')}" alt=""/>`:'<span class="item-thumbnail"></span>'; // thumbnail ID retrieved through detail; placeholder until available
 row.innerHTML=thumb+`<div class="item-copy"><strong>${esc(x.brand)} · ${esc(x.category)}</strong><small>${esc(x.first_name)} · ${new Date(x.created_at).toLocaleDateString()}</small><span class="badge-status ${x.status==='REJECTED'?'rejected':['LISTED','PAID','READY_TO_LIST'].includes(x.status)?'ready':''}">${label(x.status)}</span></div>`;row.addEventListener('click',()=>showDetail(x.id));list.append(row);});}
 async function showDetail(id){selected=id;drawList();const panel=$('#detailPanel');panel.innerHTML='<div class="empty-state"><p>Loading submission…</p></div>';try{const r=await api(`/api/admin/submissions/${encodeURIComponent(id)}`);const x=r.item;const gallery=r.photos.map(p=>`<a href="/api/admin/photos/${encodeURIComponent(p.id)}" target="_blank" rel="noopener"><img src="/api/admin/photos/${encodeURIComponent(p.id)}" alt="Customer-submitted item photo"></a>`).join('');const statusOptions=['SUBMITTED','NEEDS_INFO','ACCEPTED','AWAITING_SHIPMENT','RECEIVED','READY_TO_LIST','LISTED','SOLD','SHIPPED','PAID','REJECTED'].map(s=>`<option ${s===x.status?'selected':''} value="${s}">${label(s)}</option>`).join('');const staffOwned=x.intake_source==='STAFF_OWNED',merchantOwned=x.intake_source==='MERCHANT';const agreement=r.agreement;const signPanel=(staffOwned||merchantOwned)?'<section class="detail-mail"><h3>Company-owned inventory</h3><p>No individual customer agreement is required for this item. Merchant-owned inventory must have an active signed master agreement, accurate ship-from location, and staff review before listing.</p></section>':`<section class="detail-mail"><h3>Signed consignment agreement</h3><p class="detail-meta">${agreement?.state==='SIGNED'?`Signed by ${esc(agreement.signer_name)} on ${new Date(agreement.signed_at).toLocaleString()}`:agreement?.state==='PENDING'?'Signing link issued; waiting for customer signature.':r.agreementConfigured?'Not yet sent — approve the item to issue a link.':'Agreement not configured yet. Set reviewed terms and shipping instructions in Railway.'}</p>${agreement?.state==='SIGNED'?`<a class="small-button" href="/api/admin/submissions/${encodeURIComponent(id)}/agreement.pdf" target="_blank" rel="noopener">Download signed agreement PDF ↗</a>`:''}</section>`;const mails=r.mails.map(m=>`<div class="mail-line"><span>${esc(m.kind.replaceAll('_',' '))}</span><strong class="${m.state==='SENT'?'sent':''}">${esc(m.state)}${m.attempts?' · '+m.attempts+' attempt(s)':''}</strong></div>`).join('')||'<p class="no-results">No messages queued.</p>';const history=r.events.slice(0,8).map(e=>`<div class="mail-line"><span>${esc(e.event)}</span><small>${new Date(e.created_at).toLocaleString()}</small></div>`).join('');panel.innerHTML=`<div class="detail-wrap"><div class="detail-head"><div><span class="ref-small">${esc(x.id)}</span><h2>${esc(x.brand)} · ${esc(x.category)}</h2><span class="detail-meta">Submitted ${new Date(x.created_at).toLocaleString()}</span></div><span class="badge-status">${label(x.status)}</span></div><div class="detail-grid"><div class="meta-box"><span>Source</span>${staffOwned?'SHUKCHIC-owned inventory':merchantOwned?'Merchant drop-ship inventory':'Customer consignment'}</div>${(staffOwned||merchantOwned)?'':`<div class="meta-box"><span>Consignor</span>${esc(x.first_name)}</div><div class="meta-box"><span>Email</span><a href="mailto:${encodeURIComponent(x.email)}">${esc(x.email)}</a></div>`}<div class="meta-box"><span>Phone</span>${esc(x.phone||'Not provided')}</div><div class="meta-box"><span>Condition</span>${esc(x.condition)}</div><div class="meta-box"><span>Description</span>${esc(x.description||'Not provided')}</div><div class="meta-box"><span>Email receipt</span>${esc(x.email_status)}</div></div><div class="gallery">${gallery}</div><form class="detail-editor" id="editForm"><h3>Review & warehouse controls</h3><div class="editor-grid"><label>Status<select name="status">${statusOptions}</select></label><label>Estimated resale price (optional)<input type="number" min="0" max="100000" step="0.01" name="estimateDollars" value="${x.estimate_cents==null?'':(x.estimate_cents/100).toFixed(2)}" placeholder="0.00"></label><label>Incoming tracking<input name="tracking" maxlength="130" value="${esc(x.tracking)}"></label><label>Warehouse SKU<input name="sku" maxlength="90" value="${esc(x.sku)}" placeholder="RS-001"></label>${merchantOwned?'':`<label>Storage bin<input name="binLocation" maxlength="90" value="${esc(x.bin_location)}" placeholder="A-02"></label>`}<label class="verified-row"><input type="checkbox" name="receivedVerified" ${x.received_verified?'checked':''}>${merchantOwned?'Merchant stock, photos & ship-from verified':'Physical item received & verified'}</label><label class="span-all">Internal notes (staff only)<textarea name="adminNotes" maxlength="3000">${esc(x.admin_notes)}</textarea></label></div><div class="editor-actions"><button class="btn btn-primary" type="submit">Save Changes</button><p>${(staffOwned||merchantOwned)?'No customer e-signature or emails. Merchant inventory is held by the boutique; confirm its shipping address, stock, SKU and condition before listing.':'Approval sends a private e-sign link. Shipping instructions follow signature. Never list without signed terms and verified physical receipt.'}</p></div><div class="admin-error" id="editError" hidden></div><div class="save-notice" id="saveNotice" role="status"></div></form>${signPanel}<section class="detail-mail"><h3>Confirmation and status emails</h3>${mails}${(staffOwned||merchantOwned)?'':'<button class="small-button" id="retryEmail" style="margin-top:13px" type="button">Retry unsent emails</button>'}<span class="save-notice" id="retryNotice"></span></section><section class="detail-history"><h3>Audit trail</h3>${history}</section></div>`;
@@ -228,9 +261,17 @@ async function showDetail(id){selected=id;drawList();const panel=$('#detailPanel
     };
     if(fields.binLocation)payload.binLocation=fields.binLocation.value;
     await api(`/api/admin/submissions/${encodeURIComponent(id)}/update`,{method:'POST',body:JSON.stringify(payload)});
-    await refresh();
-    const saved=$('#saveNotice');
-    if(saved)saved.textContent='Changes saved. The item status has been updated.';
+    const previousStatus=x.status;
+    x.status=payload.status;
+    if(selected===id&&document.contains(form)){
+     reflectSavedReview(id,payload.status,previousStatus);
+     notice.textContent='Changes saved. Item status: '+label(payload.status)+'.';
+    }else{
+     // Do not redraw a different item while this save was in flight.
+     const local=items.find(item=>item.id===id);
+     if(local)local.status=payload.status;
+     updateSubmissionStats();
+    }
    }catch(err){
     const errorNode=$('#editError');
     if(errorNode){errorNode.textContent='Could not save changes: '+err.message;errorNode.hidden=false;}
