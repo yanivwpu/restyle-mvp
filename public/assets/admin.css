@@ -285,3 +285,6 @@
 .approved-published-meta{grid-column:1;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:0 5px 6px;font-size:12px;color:#6e625a}
 .approved-published-meta a{font-weight:700;color:#235a46;text-decoration:underline;text-underline-offset:2px}
 .approved-published-meta a:focus-visible{outline:2px solid #235a46;outline-offset:3px}
+
+/* Saving must not change the button width or shift nearby review controls. */
+.detail-editor .editor-actions button[type="submit"]{min-width:178px}
